@@ -86,9 +86,7 @@ def all_to_all_4D(
     elif scatter_idx == 1 and gather_idx == 2:
         # input (torch.tensor): a tensor sharded along dim 1 (bs, seqlen, hc/P, hs) output: (bs, seqlen/P, hc, hs)
         bs, seqlen, shard_hc, hs = input.shape
-        hc = shard_hc * seq_world_size
         shard_seqlen = seqlen // seq_world_size
-        seq_world_size = dist.get_world_size(group)
 
         # transpose groups of heads with the seq-len parallel dimension, so that we can scatter them!
         # (bs, seqlen, hc/P, hs) -reshape-> (bs, P, seq_len/P, hc/P, hs) -transpose(0, 3)->
@@ -101,25 +99,22 @@ def all_to_all_4D(
             .reshape(seq_world_size, shard_hc, shard_seqlen, bs, hs)
         )
 
-        output = torch.empty_like(input_t)
-        # https://pytorch.org/docs/stable/distributed.html#torch.distributed.all_to_all_single
-        # (P, bs x hc/P, seqlen/P, hs) scatter seqlen -all2all-> (P, bs x seq_len/P, hc/P, hs) scatter head
-        if seq_world_size > 1:
-            dist.all_to_all_single(output, input_t, group=group)
-            if use_sync:
-                current_omni_platform.synchronize()
-        else:
-            output = input_t
-
-        # if scattering the seq-dim, transpose the heads back to the original dimension
-        output = output.reshape(hc, shard_seqlen, bs, hs)
-
-        # (hc, seqlen/N, bs, hs) -transpose(0,2)-> (bs, seqlen/N, hc, hs)
-        output = output.transpose(0, 2).contiguous().reshape(bs, shard_seqlen, hc, hs)
-
-        return output
+        return exchange_packed_reverse(input_t, group, use_sync)
     else:
         raise RuntimeError("scatter_idx must be 1 or 2 and gather_idx must be 1 or 2")
+
+
+def exchange_packed_reverse(input_t: Tensor, group: dist.ProcessGroup | None, use_sync: bool) -> Tensor:
+    """Exchange [peer, head, local token, batch, dim] and restore local BSND order."""
+    world, heads, local, batch, dim = input_t.shape
+    if world > 1:
+        output = torch.empty_like(input_t)
+        dist.all_to_all_single(output, input_t, group=group)
+        if use_sync:
+            current_omni_platform.synchronize()
+    else:
+        output = input_t
+    return output.reshape(world * heads, local, batch, dim).transpose(0, 2).contiguous()
 
 
 def _owned_reverse_all_to_all(input, destination, group, world_size, use_sync):
@@ -224,7 +219,6 @@ def all_to_all_5D(
         bs, seqlen, _, shard_hc, hs = input.shape
         hc = shard_hc * seq_world_size
         shard_seqlen = seqlen // seq_world_size
-        seq_world_size = dist.get_world_size(group)
 
         # transpose groups of heads with the seq-len parallel dimension, so that we can scatter them!
         # (bs, seqlen, 3, hc/P, hs) -reshape-> (bs, P, seq_len/P, 3, hc/P, hs) -transpose(0, 4)->

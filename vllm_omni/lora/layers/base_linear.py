@@ -25,10 +25,14 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
     lora_a_stacked: tuple[torch.Tensor, ...]
     lora_b_stacked: tuple[torch.Tensor, ...]
 
+    # Cache equality of the gate/up shrink matrices only until the next adapter change.
+    _h3_shared_a: bool | None = None
+
     # Mask saved while the adapter is suspended; None means "not suspended".
     _diffusion_lora_suspended_slices: tuple[bool, ...] | None = None
 
     def _move_lora_buffers(self, device: torch.device) -> None:
+        self._h3_shared_a = None
         self.lora_a_stacked = tuple(tensor.to(device=device) for tensor in self.lora_a_stacked)
         self.lora_b_stacked = tuple(tensor.to(device=device) for tensor in self.lora_b_stacked)
 
@@ -47,6 +51,7 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         lora_config,
         model_config=None,
     ) -> None:
+        self._h3_shared_a = None
         self._allocate_lora_buffers(max_loras, lora_config, model_config)
         buffer_device = getattr(self, "_diffusion_lora_buffer_device", None)
         if buffer_device is not None:
@@ -64,6 +69,7 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         self._diffusion_lora_epilogue_scale: float | None = None
 
     def reset_lora(self, index: int):
+        self._h3_shared_a = None
         super().reset_lora(index)
         n_slices = getattr(self, "n_slices", 1)
         self._diffusion_lora_active_slices = (False,) * int(n_slices)
@@ -77,6 +83,7 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         lora_a: torch.Tensor | list[torch.Tensor | None],
         lora_b: torch.Tensor | list[torch.Tensor | None],
     ):
+        self._h3_shared_a = None
         super().set_lora(index, lora_a, lora_b)  # type: ignore[arg-type]
 
         n_slices = getattr(self, "n_slices", 1)
@@ -203,8 +210,14 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
 
         return y_flat.view(original_shape)
 
-    def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+    def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor | tuple[torch.Tensor, ...]:
         output = self._base_output(x, bias)
+        if x.device.type == "npu" and not torch.compiler.is_compiling():
+            from vllm_omni.platforms.npu.layers.minimax_h3 import lora_update
+
+            result = lora_update(self, x, output)
+            if result is not None:
+                return result
         return self._add_lora_delta(x, output)
 
     def __getattr__(self, name: str):

@@ -453,6 +453,19 @@ class MiniMaxH3Attention(nn.Module):
                 if kv_video_layout is not None:
                     extra["minimax_h3_reference_kv_video_layout"] = kv_video_layout
 
+        if (
+            getattr(self, "_h3_dit_projection", False)
+            and num_requests == 1
+            and not use_ring
+            and gate_compress is None
+            and reference_kv_state is None
+            and not reference_kv_compact
+            and vdn_window is None
+            and attn_mask is None
+            and backend.get_name() == "FLASH_ATTN"
+            and q.device.type == "npu"
+        ):
+            extra["_h3_dense"] = True
         metadata = AttentionMetadata(
             attn_mask=attn_mask,
             packed_padding=(
@@ -480,10 +493,21 @@ class MiniMaxH3Attention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
         total = x.shape[0]
-        qkv, _ = self.qkv_proj(x)
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
-        q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+        widths = (q_size, kv_size, kv_size)
+        if (
+            x.device.type == "npu"
+            and getattr(self, "_h3_dit_projection", False)
+            and self.vdn is None
+            and rope_table is not None
+        ):
+            from vllm_omni.platforms.npu.layers.minimax_h3 import project
+
+            qkv, _ = project(self.qkv_proj, x, "qkv", widths)
+        else:
+            qkv, _ = self.qkv_proj(x)
+        q, k, v = qkv if isinstance(qkv, tuple) else qkv.split(widths, dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_kv_heads, self.head_dim)
         v = v.view(total, self.num_kv_heads, self.head_dim)
@@ -616,7 +640,12 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        hidden, _ = self.fc1(x)
+        if x.device.type == "npu" and getattr(self, "_h3_dit_projection", False):
+            from vllm_omni.platforms.npu.layers.minimax_h3 import project
+
+            hidden, _ = project(self.fc1, x, "wide")
+        else:
+            hidden, _ = self.fc1(x)
         hidden = self.act_fn(hidden)
         out, _ = self.fc2(hidden)
         return out
@@ -787,6 +816,9 @@ class MiniMaxH3DiTBlock(nn.Module):
             quant_config,
             prefix=f"{prefix}.mlp",
         )
+        # Keep the shared text refiner and derived attention implementations on their normal path.
+        self.attn._h3_dit_projection = type(self.attn) is MiniMaxH3Attention
+        self.mlp._h3_dit_projection = self.attn._h3_dit_projection
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.adaln_out_features,

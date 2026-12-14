@@ -224,6 +224,7 @@ class _UlyssesCtx(ParallelAttentionContext):
     uaa_local_seq_len: int = 0
     orig_head_cnt: int = 0
     joint_orig_head_cnt: int = 0
+    h3_wire_layout: tuple[int, ...] | None = None
 
 
 class UlyssesParallelAttention:
@@ -604,7 +605,25 @@ class UlyssesParallelAttention:
             # head shard, matching FastVideo's DistributedAttention_VSA.
             attn_metadata.extra["gate_compress"] = gate_compress
 
+        layout = None
+        if (
+            attn_metadata is not None
+            and attn_metadata.extra.get("_h3_dense")
+            and mode == "strict"
+            and not use_ring
+            and not is_joint
+            and not defer_joint
+            and not self._ulysses_a2a_permute
+            and (self._scatter_idx, self._gather_idx) == (2, 1)
+            and gate_compress is None
+            and attn_metadata.attn_mask is None
+        ):
+            from vllm_omni.platforms.npu.layers.minimax_h3 import wire_layout
+
+            layout = wire_layout(self._ulysses_pg, query, key, value)
+            attn_metadata.extra["_h3_wire_layout"] = layout
         ctx = _UlyssesCtx(
+            h3_wire_layout=layout,
             name=self.name,
             ulysses_pg=self._ulysses_pg,
             scatter_idx=self._scatter_idx,
@@ -748,4 +767,15 @@ class UlyssesParallelAttention:
             if ctx.use_sync:
                 current_omni_platform.synchronize()
             return output
+        if ctx.h3_wire_layout is not None and attn_output.ndim == 5:
+            from vllm_omni.diffusion.distributed.comm import exchange_packed_reverse
+
+            if (
+                tuple(attn_output.shape) != ctx.h3_wire_layout
+                or not attn_output.is_contiguous()
+                or attn_output.dtype != torch.bfloat16
+                or attn_output.shape[0] != dist.get_world_size(ctx.ulysses_pg)
+            ):
+                raise ValueError("Invalid H3 packed result before reverse exchange")
+            return exchange_packed_reverse(attn_output, ctx.ulysses_pg, ctx.use_sync)
         return SeqAllToAll4D.apply(ctx.ulysses_pg, attn_output, ctx.gather_idx, ctx.scatter_idx, ctx.use_sync)
