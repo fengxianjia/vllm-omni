@@ -31,6 +31,49 @@ reference media is still encoded locally.
 
 The generated MP4 contains H.264 video and synchronized stereo audio.
 
+## Optional Ascend attention head splitting
+
+Head splitting is **off by default**. When a rank consistently finishes dense
+attention later than its peers, faster ranks can compute some query rows of
+its last head. Each row still attends to the full valid key/value sequence.
+
+To opt in, set `MINDIE_SD_FA_TYPE=ascend_laser_attention` in the server
+environment and add this option to the existing `vllm serve` command.
+If `--additional-config` is already present, merge the key into its JSON object.
+
+```bash
+--additional-config '{"h3_head_split":"auto"}'
+```
+
+Restart without the key to restore equal work. No client changes are required.
+The separate `preencode_mp4` request option controls video encoding independently.
+
+The optimization targets single-output, request-based inference on Ascend
+with strict Ulysses, Ring size 1, BF16 laser attention, head dimension 128
+and at least two heads per rank. It uses the actual Ulysses group and tensor
+shapes. Single-rank, step-based and unsupported attention paths keep their
+existing behavior.
+
+On the first eligible request, the service skips eight calls for warmup and
+times the next 24 ordinary calls. If the two sampling windows agree on a slow
+rank and there is spare capacity, it replays four calls with the proposed
+split. All ranks must report bitwise agreement, matching layout and finite
+results. Both the mean and median savings over the last three pairs must be
+positive. Call 36 still returns the equal-work output. **Call 37 of the same
+request** can use the verified plan. No separate calibration request is needed.
+
+The pipeline remembers the decision, including a decision to keep equal work,
+for up to 15 further requests with the same group and shape. It stores no
+request tensors. A different effective key/value length can trigger a new
+measurement even at the same resolution. Frequent prompt changes can therefore
+reduce or erase the benefit.
+
+Check `H3 split` in the worker logs. For a 400-call request, a successful
+calibration reports `decision=verified` and `applied=364`. Reusing a split
+reports `decision=cached` and `applied=400`. A cached decision with
+`applied=0` keeps equal work. Include calibration requests when comparing
+total latency and report steady-state latency separately.
+
 ## Optional LiteVAE video decoder
 
 To use the standard non-INT8 H3 Lite decoder, add:

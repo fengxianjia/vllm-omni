@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -20,6 +21,9 @@ from vllm_omni.diffusion.forward_context import (
     is_forward_context_available,
 )
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.platforms.npu.layers.minimax_h3_split import SplitCall
 
 logger = init_logger(__name__)
 
@@ -225,6 +229,7 @@ class _UlyssesCtx(ParallelAttentionContext):
     orig_head_cnt: int = 0
     joint_orig_head_cnt: int = 0
     h3_wire_layout: tuple[int, ...] | None = None
+    h3_split: SplitCall | None = None
 
 
 class UlyssesParallelAttention:
@@ -295,6 +300,8 @@ class UlyssesParallelAttention:
                 K/V once per AllGather rank.
         """
         mode = get_ulysses_mode(default="strict")
+        split = None
+        wire_extra = None
         if self._ulysses_a2a_permute:
             from vllm_omni.diffusion.distributed.a2a_permute import validate_a2a_permute_config
 
@@ -561,6 +568,25 @@ class UlyssesParallelAttention:
                 if self._use_sync:
                     current_omni_platform.synchronize()
             else:
+                if (
+                    attn_metadata is not None
+                    and attn_metadata.extra.get("_h3_dense")
+                    and not is_joint
+                    and not defer_joint
+                    and not self._ulysses_a2a_permute
+                    and self._sp_group.ring_world_size == 1
+                    and (self._scatter_idx, self._gather_idx) == (2, 1)
+                    and mode == "strict"
+                    and gate_compress is None
+                    and attn_metadata.attn_mask is None
+                ):
+                    wire_extra = attn_metadata.extra
+                if wire_extra is not None and not self._use_sync:
+                    from vllm_omni.platforms.npu.layers.minimax_h3_split import begin_call
+
+                    split = begin_call(self._ulysses_pg, query, key, value, wire_extra)
+                    if split is not None:
+                        wire_extra["_h3_split_call"] = split
                 query = SeqAllToAll4D.apply(
                     self._ulysses_pg, query, self._scatter_idx, self._gather_idx, self._use_sync
                 )
@@ -606,24 +632,14 @@ class UlyssesParallelAttention:
             attn_metadata.extra["gate_compress"] = gate_compress
 
         layout = None
-        if (
-            attn_metadata is not None
-            and attn_metadata.extra.get("_h3_dense")
-            and mode == "strict"
-            and not use_ring
-            and not is_joint
-            and not defer_joint
-            and not self._ulysses_a2a_permute
-            and (self._scatter_idx, self._gather_idx) == (2, 1)
-            and gate_compress is None
-            and attn_metadata.attn_mask is None
-        ):
+        if wire_extra is not None:
             from vllm_omni.platforms.npu.layers.minimax_h3 import wire_layout
 
             layout = wire_layout(self._ulysses_pg, query, key, value)
-            attn_metadata.extra["_h3_wire_layout"] = layout
+            wire_extra["_h3_wire_layout"] = layout
         ctx = _UlyssesCtx(
             h3_wire_layout=layout,
+            h3_split=split,
             name=self.name,
             ulysses_pg=self._ulysses_pg,
             scatter_idx=self._scatter_idx,
@@ -777,5 +793,8 @@ class UlyssesParallelAttention:
                 or attn_output.shape[0] != dist.get_world_size(ctx.ulysses_pg)
             ):
                 raise ValueError("Invalid H3 packed result before reverse exchange")
-            return exchange_packed_reverse(attn_output, ctx.ulysses_pg, ctx.use_sync)
+            local = exchange_packed_reverse(attn_output, ctx.ulysses_pg, ctx.use_sync)
+            return ctx.h3_split.finish(local) if ctx.h3_split is not None else local
+        if ctx.h3_split is not None:
+            raise RuntimeError("MiniMax-H3 split was admitted but the packed attention backend did not run")
         return SeqAllToAll4D.apply(ctx.ulysses_pg, attn_output, ctx.gather_idx, ctx.scatter_idx, ctx.use_sync)

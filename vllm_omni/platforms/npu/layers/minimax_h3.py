@@ -5,10 +5,13 @@
 
 from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.distributed as dist
+
+if TYPE_CHECKING:
+    from .minimax_h3_split import SplitCall
 
 # Keep the normal Linear.forward, hooks, bias handling and quantized base projection.
 _Kind = Literal["qkv", "wide"]
@@ -126,6 +129,7 @@ def try_wire(
     v: torch.Tensor,
     valid: int,
     scale: float,
+    split: "SplitCall | None" = None,
 ) -> torch.Tensor | None:
     """Pack the attention output for the reverse exchange without a second layout copy."""
     from vllm.triton_utils import HAS_TRITON
@@ -139,13 +143,23 @@ def try_wire(
         or v.shape != k.shape
     ):
         return None
-    from .minimax_h3_layout import scale_layout, to_wire
+    from .minimax_h3_layout import to_wire
+
+    if split is not None:
+        return split.compute(layout, forward, q, k, v, scale)
+    return to_wire(laser_attention(forward, q, k, v, scale), layout)
+
+
+def laser_attention(
+    forward: Callable[..., torch.Tensor], q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float
+) -> torch.Tensor:
+    from .minimax_h3_layout import scale_layout
 
     # Q keeps the padded length. K and V have already been sliced to the valid prefix.
     qs = scale_layout(q, q.shape[1], to_bnsd=True)
-    ks = scale_layout(k, valid, to_bnsd=True)
-    vs = scale_layout(v, valid, to_bnsd=True)
-    out = forward(
+    ks = scale_layout(k, k.shape[1], to_bnsd=True)
+    vs = scale_layout(v, v.shape[1], to_bnsd=True)
+    return forward(
         qs,
         ks,
         vs,
@@ -156,4 +170,3 @@ def try_wire(
         head_first=True,
         scale=scale * 256.0**2,
     )
-    return to_wire(out, layout)

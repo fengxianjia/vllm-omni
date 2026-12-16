@@ -213,6 +213,13 @@ Append to switch the DiT to MXFP4 online quantization:
 
 and remove `--enable-distributed-layerwise-offload`.
 
+### Optional attention head splitting
+
+For repeated, single-output requests with strict Ulysses and laser attention,
+see [Optional Ascend attention head splitting](MiniMax-H3.md#optional-ascend-attention-head-splitting).
+It is disabled by default. The launch commands above keep the original work
+distribution.
+
 ## Request examples
 
 Identical to the eight-card recipe; see

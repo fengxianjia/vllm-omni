@@ -4296,6 +4296,46 @@ def test_long_video_shape_requires_explicit_opt_in(duration):
     assert audio_t == round(frames / 24 * 40)
 
 
+@pytest.mark.parametrize(
+    ("settings", "device", "step_execution", "outputs", "active"),
+    [
+        ({}, "npu", False, 1, False),
+        ({"h3_head_split": "off"}, "npu", False, 1, False),
+        ({"h3_head_split": "auto"}, "npu", False, 1, True),
+        ({"h3_head_split": "auto"}, "cpu", False, 1, False),
+        ({"h3_head_split": "auto"}, "npu", True, 1, False),
+        ({"h3_head_split": "auto"}, "npu", False, 2, False),
+    ],
+)
+def test_head_split_is_opt_in_for_single_output_denoising(
+    monkeypatch, tmp_path, settings, device, step_execution, outputs, active
+):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
+    from vllm_omni.platforms.npu.layers import minimax_h3_split as split
+
+    _write_partition_index(tmp_path / "FL2VA", partition="fl2va", tasks=["t2va", "fl2va"])
+    monkeypatch.setattr(mod, "get_local_device", lambda: SimpleNamespace(type=device))
+    monkeypatch.setattr(mod, "MiniMaxH3DiTModel", lambda *args, **kwargs: torch.nn.Identity())
+    config = OmniDiffusionConfig(
+        model=str(tmp_path / "FL2VA"), task_type="fl2va", additional_config=settings, step_execution=step_execution
+    )
+    config.model_loaded.update(text_encoder=False, vae_encoder=False, vae_decoder=False)
+    pipeline = mod.MiniMaxH3Pipeline(od_config=config)
+    context = {"num_outputs": outputs, "seed": 1101, "height": 2, "width": 2}
+    monkeypatch.setattr(pipeline, "_prepare_request_inputs", lambda *args: context)
+    monkeypatch.setattr(pipeline, "_denoise_kwargs", lambda ctx: {})
+    monkeypatch.setattr(pipeline, "_decoder_stage_output", lambda videos, audios, ctx: videos)
+
+    def diffuse(**kwargs):
+        assert (split._current.get() is not None) == active
+        return torch.ones(1), torch.zeros(1)
+
+    monkeypatch.setattr(pipeline, "diffuse", diffuse)
+    assert len(pipeline.forward(_t2va_batch())) == outputs
+    assert split._current.get() is None
+
+
 @pytest.mark.parametrize("preencode", [False, True])
 @pytest.mark.parametrize("cancel_phase", ["before_prepare", "prepare", "diffuse"])
 def test_request_cancellation_at_prepare_and_decode_boundaries(preencode, cancel_phase, monkeypatch):

@@ -1540,7 +1540,9 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if wire is not None and query_ranges is None and input_scale == 256.0:
             from vllm_omni.platforms.npu.layers.minimax_h3 import try_wire
 
-            result = try_wire(wire, attention_forward, query, key, value, used_k, self.softmax_scale)
+            result = try_wire(
+                wire, attention_forward, query, key, value, used_k, self.softmax_scale, extra.get("_h3_split_call")
+            )
             if result is not None:
                 return result
         preserve_input_range = input_scale > 1

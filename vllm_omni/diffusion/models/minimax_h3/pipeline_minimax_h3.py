@@ -976,6 +976,15 @@ class MiniMaxH3Pipeline(
                 "latent_refine default."
             )
         self.device = get_local_device()
+        self._head_split = None
+        if (
+            additional_config.get("h3_head_split") == "auto"
+            and self.device.type == "npu"
+            and not od_config.step_execution
+        ):
+            from vllm_omni.platforms.npu.layers.minimax_h3_split import HeadSplit
+
+            self._head_split = HeadSplit()
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
@@ -3916,10 +3925,12 @@ class MiniMaxH3Pipeline(
                 # Open-H3-Regenerate starts from the encoded draft, not noise.
                 video_latent, audio_latent = regenerate_source
             elif context.get("continuation") is None and prefix is None:
-                video_latent, audio_latent = self.diffuse(
-                    **output_kwargs,
-                    request_context=context,
-                )
+                split = getattr(self, "_head_split", None) if num_outputs == 1 and latent_refine is None else None
+                with split.request() if split is not None else nullcontext():
+                    video_latent, audio_latent = self.diffuse(
+                        **output_kwargs,
+                        request_context=context,
+                    )
             else:
                 # A continued request is one window behind its hidden prefix,
                 # or long-video windows whose first one starts behind it.
